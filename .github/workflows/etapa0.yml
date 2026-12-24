@@ -1,0 +1,126 @@
+name: etapa 0
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  comandiva:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        erro: [base, E1, E2, E3]
+    services:
+      db:
+        image: mysql:8.4
+        env: { MYSQL_ROOT_PASSWORD: root, MYSQL_DATABASE: ci_app_principal }
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -proot"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+    env:
+      DATABASE_URL: mysql://root:root@127.0.0.1:3306/ci_app_principal
+      APP: ${{ github.workspace }}/alvo/Sistema de restaurante
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: MayconMeneses/Comandiva
+          ref: 61259d37000f4e8420116070e44ff9aaaff8cde3
+          path: alvo
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with: { version: 11.24.0 }
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: node comandiva/erros.mjs "${{ matrix.erro }}" "$APP"
+      - run: cd "$APP" && pnpm install --frozen-lockfile && pnpm run db:migrate
+      - name: Tipos
+        id: tipos
+        continue-on-error: true
+        run: cd "$APP" && pnpm run check
+      - name: Testes do projeto
+        id: projeto
+        continue-on-error: true
+        run: cd "$APP" && pnpm test
+      - name: Contraprova
+        id: contraprova
+        continue-on-error: true
+        run: cp comandiva/contraprova.test.ts "$APP/server/" && cd "$APP" && pnpm exec vitest run server/contraprova.test.ts
+      - name: Resumo
+        run: |
+          echo "RESULTADO ${{ matrix.erro }} tipos=${{ steps.tipos.outcome }} projeto=${{ steps.projeto.outcome }} contraprova=${{ steps.contraprova.outcome }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  solarclub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        erro: [base, S1, S2, S3]
+    services:
+      postgres:
+        image: postgres:18.7
+        env: { POSTGRES_PASSWORD: ci-superuser-only }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_OWNER_URL: postgres://solar_owner:lab-owner@localhost:5432/solar_test?sslmode=disable
+      TEST_DATABASE_APP_URL: postgres://solar_app:lab-app@localhost:5432/solar_test?sslmode=disable
+      REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: MayconMeneses/SolarClub
+          ref: 8c7199b4ae7d1b6c61ce24279f9a1fce16267835
+          path: alvo
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with: { go-version-file: alvo/apps/api/go.mod, cache: false }
+      - name: Plantar erro
+        if: matrix.erro != 'base'
+        run: cp "solarclub/${{ matrix.erro }}.sql" alvo/apps/api/db/migrations/00099_lab.sql
+      - name: Banco
+        env: { PGPASSWORD: ci-superuser-only }
+        run: psql -h localhost -U postgres -v ON_ERROR_STOP=1 -v owner_password=lab-owner -v app_password=lab-app -f alvo/scripts/ci-bootstrap-db.sql
+      - name: Testes do projeto
+        id: projeto
+        continue-on-error: true
+        run: cd alvo/apps/api && go test -count=1 ./...
+      - name: Contraprova
+        id: contraprova
+        continue-on-error: true
+        env:
+          OWNER: ${{ env.TEST_DATABASE_OWNER_URL }}
+          APP: ${{ env.TEST_DATABASE_APP_URL }}
+          SUPER: postgres://postgres:ci-superuser-only@localhost:5432/solar_test?sslmode=disable
+        run: bash solarclub/contraprova.sh
+      - name: Resumo
+        run: |
+          echo "RESULTADO ${{ matrix.erro }} projeto=${{ steps.projeto.outcome }} contraprova=${{ steps.contraprova.outcome }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  identidade:
+    runs-on: ubuntu-latest
+    permissions: { id-token: write }
+    steps:
+      - name: Conferir token temporário
+        run: |
+          npm init -y >/dev/null && npm i --silent --ignore-scripts jose@6.1.0
+          cat > t.mjs <<'JS'
+          import { createRemoteJWKSet, jwtVerify } from "jose";
+          const iss = "https://token.actions.githubusercontent.com";
+          const r = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=contraprova-lab`, { headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } });
+          const { value } = await r.json();
+          const chaves = createRemoteJWKSet(new URL(`${iss}/.well-known/jwks`));
+          const { payload } = await jwtVerify(value, chaves, { issuer: iss, audience: "contraprova-lab" });
+          console.log("aceito:", payload.repository === process.env.GITHUB_REPOSITORY, "commit confere:", payload.sha === process.env.GITHUB_SHA, "fluxo:", payload.job_workflow_ref);
+          let recusou = false;
+          try { await jwtVerify(value, chaves, { issuer: iss, audience: "outro" }); } catch { recusou = true; }
+          console.log("recusa outro destinatário:", recusou);
+          if (payload.repository !== process.env.GITHUB_REPOSITORY || !recusou) process.exit(1);
+          JS
+          node t.mjs
