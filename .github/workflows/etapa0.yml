@@ -91,6 +91,10 @@ jobs:
         id: projeto
         continue-on-error: true
         run: cd alvo/apps/api && go test -count=1 ./...
+      # Cada pacote recria o banco. Rodar só este por último deixa dados de várias empresas para a contraprova.
+      - name: Dados de várias empresas
+        continue-on-error: true
+        run: cd alvo/apps/api && go test -count=1 ./internal/app
       - name: Contraprova
         id: contraprova
         continue-on-error: true
